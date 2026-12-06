@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'data'))
 import build_mappo_sft as builder
+import split_mappo_roles
 from trajectory_io import arrays_to_table
 
 
@@ -73,6 +74,58 @@ class ConversionTests(unittest.TestCase):
         obs[8613+1] = 0
         self.assertEqual(builder.exclusion_reason(obs, 1), 'dead')
 
+    def test_new_sapling_request_and_shifted_dashboard(self):
+        old = self.observation(1)
+        old[8613 + 84] = np.sqrt(2) / 10
+        dashboard = np.concatenate((old[8613:8673].reshape(3, 20), np.zeros((3, 1))), axis=1)
+        dashboard[0, 20] = 1
+        new = np.concatenate((old[:8613], dashboard.reshape(-1), old[8673:])).astype(np.float32)
+        self.assertEqual(len(new), 8749)
+        view = builder.describe_obs(new, 1, [], self.classes)
+        self.assertEqual(view['role'], 'BUILDER')
+        self.assertEqual(view['request'], 'SAPLING')
+        self.assertEqual(view['inventory']['wood'], 2)
+        self.assertEqual(builder.action_name(60, self.classes['Action']), 'REQUEST_SAPLING')
+        self.assertIn('REQUEST_SAPLING', view['allowed_actions'])
+        self.assertIsNone(builder.exclusion_reason(new, 60))
+
+    def test_new_layout_full_conversion_with_sapling_action(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self.prepare(Path(tmp))
+            old = np.stack([[self.observation(a) for a in range(3)] for _ in range(3)])
+            dashboards = old[:, :, 8613:8673].reshape(3, 3, 3, 20)
+            extended = np.concatenate((dashboards, np.zeros((3, 3, 3, 1), np.float32)), axis=-1)
+            extended[:, 1, 0, 20] = 1
+            obs = np.concatenate((old[:, :, :8613], extended.reshape(3, 3, -1), old[:, :, 8673:]), axis=-1)
+            path = args.parts / 'part_000001.parquet'
+            from trajectory_io import table_to_arrays
+            data = table_to_arrays(pq.read_table(path))
+            data['obs'] = obs
+            data['actions'] = data['actions'].copy()
+            data['actions'][0, 1] = 60
+            pq.write_table(arrays_to_table(data), path)
+            with contextlib.redirect_stdout(io.StringIO()):
+                builder.build(args)
+            records = [json.loads(line) for split in ('train', 'validation', 'test')
+                       for line in (args.output / 'individual' / f'{split}.jsonl').read_text().splitlines()]
+            row = next(x for x in records if x['metadata']['step_id'] == 0 and x['metadata']['agent_id'] == 1)
+            self.assertEqual(row['messages'][2]['content'], '<action>REQUEST_SAPLING</action>')
+            self.assertEqual(json.loads(row['messages'][1]['content'])['request'], 'SAPLING')
+
+    def test_split_roles_preserves_record_and_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'individual'
+            source.mkdir()
+            from test_sft_pipeline import record
+            expected = record(tid=42)
+            for split in ('train', 'validation', 'test'):
+                (source / f'{split}.jsonl').write_text(json.dumps(expected) + '\n' if split == 'validation' else '')
+            report = split_mappo_roles.split_roles(source, root / 'by_role')
+            self.assertEqual(report['BUILDER']['validation'], 1)
+            self.assertEqual(json.loads((root / 'by_role/builder/validation.jsonl').read_text()), expected)
+            self.assertEqual((root / 'by_role/miner/validation.jsonl').read_text(), '')
+
     def prepare(self, base, output=True):
         obs = np.stack([[self.observation(a) for a in range(3)] for _ in range(3)])
         obs[1, 0, 8613+126] = 1
@@ -100,7 +153,7 @@ class ConversionTests(unittest.TestCase):
             records = {mode: [(split, json.loads(line)) for split in ('train', 'validation', 'test')
                               for line in (args.output / mode / f'{split}.jsonl').read_text().splitlines()]
                        for mode in ('individual', 'team')}
-            self.assertEqual(len(records['individual']), 7)
+            self.assertEqual(len(records['individual']), 6)
             self.assertEqual(len(records['team']), 1)
             self.assertEqual(report['team_steps_skipped'], 2)
             self.assertEqual({s for rows in records.values() for s, _ in rows}, {builder.split_for(10, 42, .05, .05)})

@@ -79,7 +79,7 @@ def run() -> None:
     use_empty_repo = setting_bool('SFT_USE_EMPTY_REPO', '0')
     if public and use_empty_repo:
         raise ValueError('SFT_PUBLIC only controls creation of a new repository')
-    skip_unreadable = setting_bool('SFT_SKIP_UNREADABLE', '1')
+    skip_unreadable = setting_bool('SFT_SKIP_UNREADABLE', '0')
 
     DATA.mkdir(parents=True, exist_ok=True)
     (DATA / 'tmp').mkdir(exist_ok=True)

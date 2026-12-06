@@ -1,0 +1,19 @@
+Removed obsolete MegaPrompt/prompt+expert_action_label tools. Git retains their history.
+data/prepare_slim_parquet.py
+data/build_level1_tree_dataset.py
+data/audit_expert_dataset.py
+train/train_sft_qwen_3.py
+train/train_sft_qwen_message_actions.py
+train/comet_sr_utils.py
+eval/craftax_llm_eval.py
+eval/dump_sr_eval_prompt.py
+eval/eval_qwen_action_accuracy.py
+eval/eval_qwen_training_trajectory.py
+eval/eval_llm_full_dataset_and_plot.py
+analysis/visualize_qwen_env_rollout.py
+analysis/plot_expert_trajectory_distributions.py
+analysis/visualize_sr_test.py
+analysis/visualize_jsonl_trajectories.py
+analysis/plot_all_actions_per_agent.py
+archive/train_sft_qwen.py
+archive/train_sft_qwen_2.py

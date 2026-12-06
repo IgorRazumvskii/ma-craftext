@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Evaluate three role adapters in the real instruction environment; fixed cases, no API."""
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import subprocess
+import sys
+from model_policy import ModelPolicy
+
+
+class Environment:
+    def __init__(self, python, config):
+        self.proc = subprocess.Popen([python, '-u', str(Path(__file__).with_name('env_service.py')), '--config', config],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        try: self.ready = self.read()
+        except BaseException:
+            self.close()
+            raise
+    def read(self):
+        line = self.proc.stdout.readline()
+        if not line: raise RuntimeError(f'Environment exited ({self.proc.poll()}); see stderr')
+        result = json.loads(line)
+        if not result.get('ok'): raise RuntimeError(result.get('error'))
+        return result
+    def request(self, **payload):
+        self.proc.stdin.write(json.dumps(payload)+'\n'); self.proc.stdin.flush()
+        return self.read()
+    def close(self):
+        if self.proc.poll() is None:
+            try:
+                self.proc.stdin.write('{"cmd":"close"}\n'); self.proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+            try: self.proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                try: self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired: self.proc.kill(); self.proc.wait()
+        try: self.proc.stdin.close()
+        except BrokenPipeError: pass
+        self.proc.stdout.close()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for role in ('miner','builder','crafter'): p.add_argument('--'+role, type=Path, required=True, help='Adapter checkpoint/final directory')
+    p.add_argument('--cases', type=Path, required=True, help='JSON list of {instruction_idx, seed}; keep development/test cases separate')
+    p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--env-python', default=sys.executable)
+    p.add_argument('--config', default='easy_train')
+    p.add_argument('--max-steps', type=int, default=512)
+    p.add_argument('--max-length', type=int, default=2048)
+    p.add_argument('--max-new-tokens', type=int, default=32)
+    p.add_argument('--device', choices=['auto','cpu','cuda'], default='auto')
+    p.add_argument('--quantize', action='store_true')
+    args = p.parse_args()
+    cases = json.loads(args.cases.read_text())
+    if not cases or args.max_steps <= 0: raise ValueError('Need cases and a positive step limit')
+    keys = [(c['instruction_idx'], c['seed']) for c in cases]
+    if len(set(keys)) != len(keys): raise ValueError('Duplicate evaluation case')
+    if args.output.exists(): raise ValueError('Evaluation output must be new')
+    env = Environment(args.env_python, args.config)
+    try:
+        if any(type(i) is not int or type(s) is not int or not 0 <= i < len(env.ready['instructions']) or not 0 <= s < 2**32 for i,s in keys):
+            raise ValueError('Invalid evaluation cases')
+        for case in cases:
+            ii = case['instruction_idx']
+            actual_task = env.ready['tasks'][env.ready['instruction_to_task'][ii]]
+            if case.get('task', actual_task) != actual_task or case.get('instruction_text', env.ready['instructions'][ii]) != env.ready['instructions'][ii]:
+                raise ValueError('Cases do not match the selected environment catalogue')
+        policy = ModelPolicy({r.upper():getattr(args,r) for r in ('miner','builder','crafter')}, device=args.device,
+                             quantize=args.quantize, max_length=args.max_length, max_new_tokens=args.max_new_tokens)
+        args.output.mkdir(parents=True)
+        (args.output/'config.json').write_text(json.dumps({k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},indent=2))
+        (args.output/'cases.json').write_text(json.dumps(cases, indent=2))
+        results = []; errors = Counter(); total_actions = 0
+        with (args.output/'steps.jsonl').open('x') as log:
+            for instruction, seed in keys:
+                views = env.request(cmd='reset', instruction_idx=instruction, seed=seed)['views']
+                success = False; done = False
+                for step in range(args.max_steps):
+                    answers = [policy.act(v['role'], v['messages'], v['allowed_actions']) for v in views]
+                    for answer in answers:
+                        total_actions += 1
+                        if answer['error']: errors[answer['error']] += 1
+                    # Every agent acts on the SAME pre-step state, regardless of generation order.
+                    result = env.request(cmd='step', actions=[a['action'] for a in answers])
+                    log.write(json.dumps({'instruction_idx':instruction,'seed':seed,'step':step,'views':views,'answers':answers,
+                                          'success':result['success'],'done':result['done']})+'\n'); log.flush()
+                    success = result['success']; done = result['done']
+                    if done: break
+                    views = result['views']
+                task = env.ready['tasks'][env.ready['instruction_to_task'][instruction]]
+                record = {'instruction_idx':instruction,'seed':seed,'task':task,'success':success,'steps':step+1,'truncated':not done}
+                results.append(record); print(json.dumps(record), flush=True)
+                (args.output/'episodes.json').write_text(json.dumps(results,indent=2))
+        by_task = defaultdict(list)
+        for r in results: by_task[r['task']].append(r)
+        sr = {t:sum(r['success'] for r in rows)/len(rows) for t,rows in by_task.items()}
+        successful = [r['steps'] for r in results if r['success']]
+        summary = {'episodes':len(results),'micro_sr':sum(r['success'] for r in results)/len(results),
+                   'macro_sr':sum(sr.values())/len(sr),'task_sr':sr,'tasks_evaluated':len(sr),
+                   'mean_success_steps':sum(successful)/len(successful) if successful else None,
+                   'generated_actions':total_actions,'errors':dict(errors),'invalid_rate':sum(errors.values())/max(1,total_actions)}
+        (args.output/'summary.json').write_text(json.dumps(summary,indent=2)); print(json.dumps(summary,indent=2))
+    finally: env.close()
+
+
+if __name__ == '__main__': main()

@@ -21,15 +21,16 @@ PROJECT = ROOT.parent
 WORK = PROJECT.parent
 CRAFTAX = PROJECT / 'MultyAgentCrafText/MA-Craftax'
 from trajectory_io import table_to_arrays, load_scenarios, read_layout
+from sft_records import ineffective_reason
 
 DEFAULT_PARTS = WORK / 'HF/datasets/mappo_100k_20261101_210728_parts'
 DEFAULT_SCENARIOS = PROJECT / 'CrafText/craftext/dataset/scenarious/jax_conditional_achievements/instructions.py'
-REQUESTS = ['FOOD', 'DRINK', 'WOOD', 'STONE', 'IRON', 'COAL', 'DIAMOND', 'RUBY', 'SAPPHIRE', 'PICKAXE', 'SWORD', 'ARMOUR', 'BOW', 'ARROWS', 'TORCHES']
+REQUESTS = ['FOOD', 'DRINK', 'WOOD', 'STONE', 'IRON', 'COAL', 'DIAMOND', 'RUBY', 'SAPPHIRE', 'PICKAXE', 'SWORD', 'ARMOUR', 'BOW', 'ARROWS', 'TORCHES', 'SAPLING']
 ROLES = ['MINER', 'BUILDER', 'CRAFTER']
 INVENTORY = ['wood', 'stone', 'coal', 'iron', 'diamond', 'sapphire', 'ruby', 'sapling', 'torches', 'arrows', 'books', 'pickaxe_tier', 'sword_tier', 'sword_enchantment', 'bow_enchantment', 'bow']
 STATS = ['food', 'drink', 'energy', 'mana', 'xp', 'dexterity', 'strength', 'intelligence']
 COMMON = [0, 1, 2, 3, 4, 5, 6, 17, 19, 52, 53]
-BUILDER = [45, 46, 47, 48, 49, 50, 51, 7, 8, 9, 10, 28, 11, 12, 13, 20, 14, 15, 16, 21, 22, 23, 25, 38]
+BUILDER = [45, 46, 47, 48, 49, 50, 51, 60, 7, 8, 9, 10, 28, 11, 12, 13, 20, 14, 15, 16, 21, 22, 23, 25, 38]
 
 OFFSCREEN_DIRECTIONS = ('west', 'east', 'north', 'northwest', 'northeast',
                         'south', 'southwest', 'southeast')
@@ -59,12 +60,22 @@ TOOL_UPGRADES = {11: (11, 1), 12: (11, 2), 13: (11, 3), 20: (11, 4),
                  14: (12, 1), 15: (12, 2), 16: (12, 3), 21: (12, 4)}
 
 
+def observation_sections(obs):
+    """Decode both the legacy 15-request and current 16-request dashboards."""
+    if len(obs) not in (8746, 8749):
+        raise ValueError(f'Expected compact observation of length 8746 or 8749, got {len(obs)}')
+    width = 20 if len(obs) == 8746 else 21
+    raw_tail = np.asarray(obs[8613:], dtype=float)
+    dashboard = raw_tail[:3 * width].reshape(3, width)
+    # The remaining layout is unchanged. Normalize it for existing offsets, while
+    # keeping the complete dashboard for the sapling request information.
+    tail = np.concatenate((dashboard[:, :20].reshape(-1), raw_tail[3 * width:]))
+    return dashboard, tail
+
+
 def exclusion_reason(obs, action):
     """Exclude only actions provably ineffective under the current game code."""
-    if len(obs) != 8746:
-        raise ValueError(f'Expected compact 8746-feature observation, got {len(obs)}')
-    tail = np.asarray(obs[8613:], dtype=float)
-    dashboard = tail[:60].reshape(3, 20)
+    dashboard, tail = observation_sections(obs)
     if dashboard[0, 1] <= .5:
         return 'dead'
     if tail[126] > .5 or tail[127] > .5:
@@ -88,14 +99,16 @@ def action_name(value, actions):
         return f'GIVE_TO_TEAMMATE_{value - 51}'
     if value in range(54, 60):
         return 'REQUEST_' + REQUESTS[9 + value - 54]
+    if value == 60:
+        return 'REQUEST_SAPLING'
     if value not in actions:
         raise ValueError(f'Unknown action ID {value}')
     return actions[value]
 
 
-def allowed(role, actions):
+def allowed(role, actions, include_sapling=True):
     ids = COMMON + ([54] if role == 'MINER' else [55] if role == 'CRAFTER' else BUILDER)
-    return [action_name(i, actions) for i in ids]
+    return [action_name(i, actions) for i in ids if include_sapling or i != 60]
 
 
 def split_for(tid, seed, val, test):
@@ -108,8 +121,8 @@ def n(v):
  return round(float(v),6)
 
 def describe_obs(obs, agent, history, classes):
- if len(obs) != 8746: raise ValueError(f'Expected compact 8746-feature observation, got {len(obs)}')
- grid=obs[:8613].reshape(9,11,87); tail=obs[8613:]; dash=tail[:60].reshape(3,20); pos=[agent]+[x for x in range(3) if x!=agent]
+ dash,tail=observation_sections(obs)
+ grid=obs[:8613].reshape(9,11,87); pos=[agent]+[x for x in range(3) if x!=agent]
  terrain=[]; unknown_items=[]; objects=[]; nearest={}
  for y in range(9):
   names=[]
@@ -137,11 +150,11 @@ def describe_obs(obs, agent, history, classes):
   terrain.append(' '.join(names))
  team=[];directions=tail[60:84].reshape(3,8)
  for j in (1,2):
-  d=dash[j]; roleid=np.flatnonzero(d[2:5]>.5);rq=np.flatnonzero(d[5:20]>.5);di=np.flatnonzero(directions[j]>.5)
+  d=dash[j]; roleid=np.flatnonzero(d[2:5]>.5);rq=np.flatnonzero(d[5:]>.5);di=np.flatnonzero(directions[j]>.5)
   team.append({'slot':j,'id':f'agent_{pos[j]}','role':ROLES[int(roleid[0])] if len(roleid)==1 else 'unknown','health':n(d[0]*10),'alive':bool(d[1]>.5),'request':REQUESTS[int(rq[0])] if len(rq)==1 else None,'offscreen_direction':OFFSCREEN_DIRECTIONS[int(di[0])] if len(di)==1 else None})
  d=dash[0];rid=np.flatnonzero(d[2:5]>.5)
  if len(rid)!=1: raise ValueError('Unknown or invalid agent role')
- own_request=np.flatnonzero(d[5:20]>.5)
+ own_request=np.flatnonzero(d[5:]>.5)
  invraw=tail[84:100]; inv={name:(int(np.rint((float(v)*10)**2)) if i<10 else int(round(float(v)*4)) if i in (11,12) else n(v)) for i,(name,v) in enumerate(zip(INVENTORY,invraw))}
  potion=[int(round((float(v)*10)**2)) for v in tail[100:106]]
  stats={k:n(v*10) for k,v in zip(STATS,tail[106:114])}
@@ -155,7 +168,7 @@ def describe_obs(obs, agent, history, classes):
   'world':{'light_level':n(tail[129]),'dungeon_level':n(tail[130]*10),'level_cleared':bool(tail[131]>.5),'boss_vulnerable':bool(tail[132]>.5)},
   'observation':{'terrain_rows':terrain,'nearest_visible_terrain':[{'type':name,'relative':[y-4,x-5]} for name,(_,y,x) in sorted(nearest.items())],
                  'visible_entities':objects,'item_state_unknown':unknown_items},
-  'teammates':team,'selected_action_history':history,'allowed_actions':allowed(ROLES[int(rid[0])],classes['Action'])}
+  'teammates':team,'selected_action_history':history,'allowed_actions':allowed(ROLES[int(rid[0])],classes['Action'], include_sapling=len(obs)==8749)}
 
 
 
@@ -254,6 +267,7 @@ def build(args):
     output = args.output.expanduser().resolve() if args.output else None
     if output is not None:
         output.mkdir(parents=True, exist_ok=False)
+        (output/'INCOMPLETE').write_text('Conversion is not complete; do not train on this output.\n')
         for mode in modes: (output / mode).mkdir()
     counts = Counter(); action_counts = Counter(); role_counts = Counter(); task_counts = Counter()
     skipped, skipped_actions, team_reasons = Counter(), Counter(), Counter()
@@ -310,6 +324,10 @@ def build(args):
                             history = [action_name(int(cache[tid][j][agent]), classes['Action'])
                                        for j in range(max(0, step-args.history), step)]
                             view = describe_obs(data['obs'][i, agent], agent, history, classes)
+                            reason = ineffective_reason(view, target)
+                            if reason:
+                                skipped[reason] += 1; skipped_actions[(reason, target)] += 1; reasons.append(reason)
+                                continue
                             if target not in view['allowed_actions']:
                                 raise ValueError(f'Action {target} invalid for {view["role"]}, trajectory {tid}, step {step}')
                             views[agent], targets[agent] = view, target
@@ -340,6 +358,7 @@ def build(args):
             for f in files.values():
                 if api is not None: f.abort()
                 else: f.close()
+            if output is not None: (output/'INCOMPLETE').write_text('Conversion failed; do not train on this output.\n')
             raise
         for f in files.values(): f.close()
     source_root = args.constants_file.resolve().parent
@@ -363,22 +382,24 @@ def build(args):
         'individual_task_counts': dict(task_counts), 'skipped_agent_steps_by_reason': dict(skipped),
         'skipped_agent_actions': {f'{reason}:{action}': count for (reason, action),count in skipped_actions.items()},
         'team_steps_skipped': team_skipped_steps, 'team_skip_reasons_overlap': dict(team_reasons),
-        'filter_note': 'Using current game logic, exclude dead/sleeping/resting agents and selected crafting or placement actions that cannot succeed given own resources, plus non-upgrading tool crafts. A team step is excluded if any agent is excluded. Other ineffective actions may remain.',
+        'filter_note': 'Using current game logic, exclude dead/sleeping/resting agents and selected crafting or placement actions that cannot succeed given own resources, plus non-upgrading tool crafts, crafting without visible required stations, surface ASCEND and empty warrior transfers. Unknown terrain does not prove a missing station. A team step is excluded if any agent is excluded. Other ineffective actions may remain.',
         'seed': args.seed, 'validation_fraction': args.val_fraction, 'test_fraction': args.test_fraction,
-        'history_length': args.history}
+        'history_length': args.history,
+        'sft_records_sha256': hashlib.sha256((ROOT/'data/sft_records.py').read_bytes()).hexdigest()}
     report_bytes = (json.dumps(report, ensure_ascii=False, indent=2)+'\n').encode('utf-8')
     if api is not None:
         api.upload_file(path_or_fileobj=report_bytes, path_in_repo='report.json', repo_id=args.hf_repo_id, repo_type='dataset', commit_message='Upload conversion report')
         api.upload_file(path_or_fileobj=hub_dataset_card(counts, modes).encode('utf-8'), path_in_repo='README.md', repo_id=args.hf_repo_id, repo_type='dataset', commit_message='Publish completed dataset card')
     else:
         (output / 'report.json').write_bytes(report_bytes)
+    if output is not None: (output/'INCOMPLETE').unlink()
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--mode', choices=('individual', 'team', 'both'), default='both')
-    p.add_argument('--parts', type=Path, default=DEFAULT_PARTS)
+    p.add_argument('--parts', type=Path, required=True)
     p.add_argument('--scenario-file', type=Path, default=DEFAULT_SCENARIOS)
     p.add_argument('--constants-file', type=Path, default=CRAFTAX/'craftax/craftax_together_talens/constants.py')
     destination = p.add_mutually_exclusive_group(required=True)

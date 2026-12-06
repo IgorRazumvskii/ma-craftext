@@ -13,10 +13,10 @@ services:
       SFT_OUTPUT_REPO: ${SFT_OUTPUT_REPO:?Set SFT_OUTPUT_REPO to a new dataset repo owner/name}
       SFT_PUBLIC: ${SFT_PUBLIC:-0}
       SFT_USE_EMPTY_REPO: ${SFT_USE_EMPTY_REPO:-0}
-      SFT_SKIP_UNREADABLE: ${SFT_SKIP_UNREADABLE:-1}
+      SFT_SKIP_UNREADABLE: ${SFT_SKIP_UNREADABLE:-0}
       SFT_SHARD_MIB: ${SFT_SHARD_MIB:-64}
       SFT_MAX_SHARDS: ${SFT_MAX_SHARDS:-0}
-      SFT_MODE: ${SFT_MODE:-both}
+      SFT_MODE: ${SFT_MODE:-individual}
     volumes:
       - type: bind
         source: ${SFT_WORK_DIR:-./sft-data}

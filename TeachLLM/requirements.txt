@@ -1,12 +1,12 @@
-torch>=2.1.0
-transformers>=4.44.0
-datasets>=2.18.0
-accelerate>=0.30.0
-trl>=0.12.0
-peft>=0.11.0
-sentencepiece>=0.2.0
-protobuf>=4.25.0
-PyYAML>=6.0.0
-matplotlib>=3.7.0
-imageio>=2.31.0
-Pillow>=10.0.0
+# Python 3.11. Install an appropriate PyTorch CUDA wheel on the training server.
+# Torch >=2.6 is needed for safe Trainer optimizer/RNG checkpoint restoration.
+torch>=2.6,<2.7
+transformers==4.57.1
+peft==0.17.1
+accelerate==1.10.1
+numpy>=1.26,<2
+pyarrow>=17,<22
+huggingface_hub>=0.34,<1
+PyYAML>=6,<7
+# QLoRA only: scripts/install.sh --qlora (NVIDIA CUDA).
+# JAX environment dependencies stay in the MA-Craftax environment.

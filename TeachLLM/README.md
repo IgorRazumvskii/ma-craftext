@@ -1,76 +1,210 @@
-# TeachLLM
+# TeachLLM: три ролевых агента на структурированных наблюдениях
 
-Инструменты для подготовки датасета и обучения моделей для MA-Craftax.
+Подготовка индивидуальных `messages` → проверка данных → отдельный LoRA/QLoRA-адаптер
+для MINER, BUILDER и CRAFTER → совместная оценка в MA-CrafText. `CRAFTER` в датасете
+означает воина (WARRIOR), а изготовлением предметов занимается BUILDER.
+Модель скачивается и работает на вашем GPU; платный LLM API не нужен.
 
-## Подготовка датасета из MAPPO-траекторий
+## Что использовать
 
-`data/build_mappo_sft.py` самостоятельно преобразует исходные Parquet в JSONL с полем `messages`, подходящим для применения chat template Qwen2.5-Instruct. Генератору не нужен MegaPrompt: он читает описание наблюдений из соседнего `MultyAgentCrafText/MA-Craftax` и тексты заданий из соседнего `CrafText`.
+- `data/build_mappo_sft.py`: исходный MAPPO Parquet → individual/team JSONL.
+- `data/split_mappo_roles.py`: individual → miner/builder/crafter с сохранением splits.
+- `data/audit_sft.py`: схема, роли, действия, дубли, пересечения эпизодов, неэффективные действия.
+- `train/train_sft.py`: обучение одного ролевого адаптера, dry-run, checkpoint/resume.
+- `eval/evaluate_actions.py`: совпадение действий на validation/test (это НЕ SR среды).
+- `eval/env_service.py`: настоящая среда и CrafText checkers в отдельном JAX-процессе.
+- `eval/make_cases.py`: фиксированный список задач/инструкций/seed для rollout.
+- `eval/evaluate.py`: три адаптера на одной базовой модели, совместные прохождения.
+- `scripts/run.sh`: общая точка запуска; каждая команда поддерживает `--help`.
 
-Доступны два варианта, которые можно создать за один запуск (`--mode both`):
+Старые инструменты MegaPrompt, четыре дублирующих trainer, их evaluation/plotting-скрипты
+удалены. Список — `REMOVED_SCRIPTS.txt`; их исходники остаются в git-истории.
+Старый пример в `dataset/` сохранён как данные; новый trainer его формат не принимает.
 
-- `individual` — одна запись на агента: его роль, наблюдение и история выбранных действий; ответ — `<action>UP</action>`.
-- `team` — одна запись на командный шаг с тремя отдельными наблюдениями; ответ содержит по `<action>` для каждого агента.
+## Установка
 
-Карта содержит названия клеток и координаты относительно агента. Неизвестное содержимое клеток обозначено отдельно. Разбиение train/validation/test определяется ID траектории, поэтому разные шаги одной траектории и оба варианта не пересекают границы выборок. Тексты системных промптов находятся в `data/prompts/`.
-
-Действия взяты из успешных эпизодов команды, но успех эпизода не означает, что каждое действие оптимально. Конвертер исключает шаги отдельных агентов в некоторых случаях, когда действие заведомо не может сработать; командная запись исключается, если исключено действие хотя бы одного агента. Это меняет распределение данных, поэтому проверяйте статистику в `report.json`. Текст задания восстанавливается из текущих файлов сценариев: исходная версия сценариев при сборе траекторий не установлена. Полный список проверок и хеши исходных файлов также есть в отчёте.
-
-### Локальная проверка
+Python 3.11. Сначала установите подходящую CUDA-сборку PyTorch 2.6 на сервере,
+либо используйте `scripts/install.sh`, затем проверьте `torch.cuda.is_available()`.
 
 ```bash
 cd /path/to/ma-craftext/TeachLLM
-python -m pip install -r docker/requirements-sft.txt
-python data/build_mappo_sft.py \
-  --parts /path/to/trajectory/parts \
-  --mode both --max-shards 2 \
-  --output /tmp/mappo-sft-example
+./scripts/install.sh --qlora
+# Для обычного LoRA или CPU smoke-test: ./scripts/install.sh
 ```
 
-Каталог результата должен быть новым. В нём появятся `individual/`, `team/` с файлами выборок и `report.json`. Для обработки всех частей уберите `--max-shards 2`. Для пропуска повреждённых Parquet можно добавить `--skip-unreadable`; пропущенные файлы будут перечислены в отчёте. Тесты запускаются командой `python -m unittest discover -s tests -v`.
+Базовая модель: `Qwen/Qwen3-4B-Instruct-2507`. Версии Transformers/PEFT/Accelerate
+зафиксированы в `requirements.txt`. Для V100 precision=fp16, для A100/H100 доступен bf16;
+режим auto выбирает по устройству. FlashAttention-2 не требуется. На CPU поддержан
+LoRA smoke-test, а не практическое обучение 4B. Один запуск обучает одну роль на одном GPU.
+Адаптеры можно обучать последовательно на одинаковых исходных весах.
 
-### Запуск на сервере через Docker и сохранение в Hugging Face
+JAX/Craftax оставьте в отдельном рабочем окружении проекта: передавайте его Python через
+`--env-python`. Новый код не обновляет и не устанавливает JAX поверх окружения обучения.
+Среда по умолчанию использует CPU, модель — CUDA. `TEACHLLM_PYTHON` переопределяет
+интерпретатор `scripts/run.sh`.
 
-Нужны Docker с Compose и токен HF с правом читать исходный и создавать/записывать целевой dataset-репозиторий. В каталоге проекта на сервере:
+## Актуальные данные
+
+На проверенной машине находятся:
 
 ```bash
-cd ~/work/TeachLLM
-export HF_TOKEN='ваш_токен'
-export SFT_SOURCE_FOLDER=parts
-export SFT_SOURCE_REVISION=1e52c83cc81b14cd78dd11b299fe3d5f07d4abe4
-export SFT_OUTPUT_REPO=igor69raz/dataset-for-llm-v3
-export SFT_MODE=both
-export SFT_USE_EMPTY_REPO=0
+DATA_ROOT=/Users/igor/work/HF/datasets
+MIX="$DATA_ROOT/heuristic_v4_rl_compatible_20261124/mix_manifest.json"
 ```
 
-Укажите ещё не существующий `SFT_OUTPUT_REPO`. Новый репозиторий по умолчанию будет приватным; чтобы создать публичный, задайте `export SFT_PUBLIC=1`. Если прежний каталог с траекториями доступен, используйте его для повторного использования загрузки:
+Manifest содержит RL + эвристики **v4**, где строительство, крафт и передачи уже
+сохранены. Не путайте его с удалённой маленькой локальной выборкой v3.
+`decision_scope=0` не считается ошибкой и не исключается. Центральный учитель может
+использовать больше информации, чем локальная модель: это ограничение эксперимента,
+а не повод автоматически удалить весь крафт.
+
+Поддерживаются:
+
+- `--data /path/to/mix_manifest.json` с существующей структурой `roles/ROLE/SPLIT/files`;
+- `--data /path/to/mappo_roles_snapshot_20261123`;
+- несколько `--data`, например RL-каталог и корень эвристического экспорта с `roles/`.
+
+На другом сервере абсолютные пути в manifest нужно обновить, либо передать каталоги
+через отдельные `--data`. Не подключайте одновременно manifest и перечисленные в нём
+файлы: одинаковый файл дважды запрещён. Номера источников в отчётах соответствуют
+порядку `--data` и файлов в manifest; сохраняйте этот порядок между splits и ролями.
 
 ```bash
-export SFT_WORK_DIR="$HOME/work/MegaPrompt/sft-data"
+./scripts/run.sh audit --data "$MIX" --output /tmp/sft-audit.json
 ```
 
-Иначе переменную `SFT_WORK_DIR` можно не задавать: будет создан `TeachLLM/sft-data`. После этого:
+Аудит проходит все роли и splits до выборки обучающих примеров. ID эпизода проверяется
+в пространстве своего источника, чтобы независимые выгрузки могли иметь одинаковые ID.
+При `audit` проверяется также согласованность splits между ролями. Если исходные seed
+есть в metadata, проверяются их пересечения; отдельные sidecar автоматически не
+подмешиваются. Отсутствие RL seed не позволяет доказать независимость миров.
+Validation эвристик — development; пустой heuristic test не заменяется validation.
+
+Trainer и конвертер исключают некоторые доказуемо неэффективные действия: отсутствие
+материалов/апгрейда, недоступную станцию при полностью видимых соседних клетках,
+ASCEND на поверхности и пустую передачу воина. Неизвестная клетка не доказывает
+отсутствие станции. Отсутствие запроса у партнёра не доказывает неудачу: запрос и GIVE
+могут выполняться одновременно. NOOP и перемещения автоматически не удаляются.
+Для контрольного эксперимента trainer имеет `--keep-ineffective`.
+
+Это не доказательство оптимальности остальных действий. Исходные JSONL не изменяются.
+Системный промпт и observation contract всех источников должны совпадать;
+`metadata`, sidecar и финальные состояния не передаются модели.
+
+## Обучение
+
+Сначала dry-run: проверяет все splits, выбирает фиксированную подвыборку и токенизирует
+каждый выбранный train/validation пример. Веса модели не загружаются. Ответы не обрезаются:
+если пример длиннее контекста, нужно увеличить `--max-length` или явно пересобрать входы.
 
 ```bash
-docker compose -f compose.sft.yaml up -d --build
-docker compose -f compose.sft.yaml logs -f sft
+./scripts/run.sh train --data "$MIX" --role BUILDER \
+  --output runs/builder --max-train 30000 --balance-tasks --dry-run
 ```
 
-Контейнер скачивает исходные Parquet из `igor69raz/ma-craftax-dataset` на диск сервера и сохраняет их между запусками. Индекс при обработке временно создаётся в `sft-data/tmp` и удаляется после завершения. Готовые JSONL собираются порциями в оперативной памяти и отправляются в HF без сохранения JSONL на диск сервера. Генерация выполняется на CPU; GPU не используется. `Ctrl+C` прекращает просмотр логов, контейнер продолжает работу. Для проверки состояния: `docker compose -f compose.sft.yaml ps -a`.
+После успешной проверки запустите ту же команду без `--dry-run`:
 
-Чтобы использовать уже созданный репозиторий, в котором кроме `.gitattributes` нет файлов, задайте `SFT_USE_EMPTY_REPO=1`; существующие данные скрипт не перезаписывает. Загрузка не поддерживает продолжение прерванной публикации: если в репозитории уже появились файлы, для повторного запуска выберите новый репозиторий. `README.md` и `report.json` публикуются после записи частей; проверяйте итоговое сообщение `Completed` и отчёт. Токен не добавляйте в git.
-
-После успешного завершения конфигурации можно загрузить по отдельности:
-
-```python
-from datasets import load_dataset
-individual_train = load_dataset('igor69raz/dataset-for-llm-v3', 'individual', split='train')
-team_train = load_dataset('igor69raz/dataset-for-llm-v3', 'team', split='train')
+```bash
+./scripts/run.sh train --data "$MIX" --role BUILDER \
+  --output runs/builder --max-train 30000 --balance-tasks
+./scripts/run.sh train --data "$MIX" --role MINER \
+  --output runs/miner --max-train 30000 --balance-tasks
+./scripts/run.sh train --data "$MIX" --role CRAFTER \
+  --output runs/crafter --max-train 30000 --balance-tasks
 ```
 
-`datasets` устанавливается отдельно. Не передавайте `metadata` модели; при обучении применяйте chat template и рассчитывайте loss по ответу assistant. Длина контекста и фактическое усечение должны быть проверены для выбранного токенизатора и конфигурации обучения.
+Начальные параметры: QLoRA NF4, rank=16, alpha=32, dropout=.05, LR=1e-4,
+microbatch=1, accumulation=32, один проход, контекст 2048. Это стартовая конфигурация,
+не найденный оптимум. `--max-train 0` использует все оставшиеся train-примеры.
+`--balance-tasks` равномернее распределяет ограниченную подвыборку по задачам без
+дублирования записей; он не задаёт веса источников и не балансирует все действия.
+Доли источников/задач выбранной подвыборки записываются в `run_config.json`.
+Сравнивайте RL-only с RL+heuristic при одинаковом бюджете; следите за NOOP в v4.
 
-## Существующие скрипты обучения и оценки
+Loss считается только по assistant и завершающим токенам. Проверяется, что токены
+inference-prefix совпадают с началом training-последовательности. Паддинг имеет label=-100,
+настоящий EOS остаётся обучающим. Packing и неявное усечение отключены.
+JSONL индексируются по смещениям на диске: не нужно держать все тексты и токены в RAM.
 
-Скрипты в `train/` и `eval/` относятся к предыдущему формату: в частности, `train/train_sft_qwen_3.py` ожидает `prompt` и `expert_action_label`, а не новый `messages`. Непосредственное обучение на новом датасете и оценку в среде необходимо отдельно адаптировать и проверить; старые пути оценки ссылаются на удалённый MegaPrompt. Создание датасета само по себе не проверяет качество обучения или работу политики в среде.
+Артефакты: `run_config.json`, `data_audit.json`, `versions.json`, `checkpoint-N/`, `final/`.
+Checkpoint содержит optimizer/scheduler/RNG; `final/` — адаптер и токенизатор для inference.
+Не выбирайте лучшую игровую модель только по validation loss.
 
-Помощь по старым инструментам доступна через `./scripts/run.sh --help`; их установка — через `./scripts/install.sh`.
+```bash
+./scripts/run.sh train --data "$MIX" --role BUILDER \
+  --output runs/builder --max-train 30000 --balance-tasks \
+  --resume runs/builder/checkpoint-250
+```
+
+Для resume параметры, выбранные файлы (SHA256), chat template и код подготовки должны
+совпадать с исходным запуском. Используйте первоначальный output. Для другого эксперимента
+создайте новый каталог. Не редактируйте JSONL во время обучения.
+
+## Оценка
+
+```bash
+./scripts/run.sh eval-actions --data "$MIX" --role BUILDER \
+  --adapter runs/builder/final --split validation --limit 500 \
+  --output /tmp/builder-actions.json
+```
+
+Неправильный формат ответа отдельно учитывается как ошибка, даже если fallback NOOP
+совпал с ответом учителя. Оценка не исправляет ответы поиском названия действия в произвольном тексте.
+
+Для SR сначала создайте воспроизводимый development-набор на реальном каталоге среды:
+
+```bash
+ENV_PYTHON=/path/to/craftax-env/bin/python
+./scripts/run.sh make-cases --env-python "$ENV_PYTHON" --config easy_train \
+  --tasks COLLECT_WOOD PLACE_TABLE MAKE_IRON_PICKAXE MAKE_IRON_SWORD \
+  --episodes-per-task 10 --seed-start 10000000 --output /tmp/dev-cases.json
+./scripts/run.sh rollout --env-python "$ENV_PYTHON" --config easy_train \
+  --miner runs/miner/final --builder runs/builder/final --crafter runs/crafter/final \
+  --cases /tmp/dev-cases.json --output runs/dev-rollout --quantize
+```
+
+Диапазон seed здесь — пример; его независимость от ваших сборов нужно установить отдельно.
+Для финального test резервируйте другие миры и новые инструкции/комбинации задач.
+Один и тот же config должен использоваться при создании cases и оценке.
+
+Все три действия выбираются по одному pre-step состоянию и применяются одновременно.
+Сериализация наблюдения общая с конвертером; embedding инструкции удаляется по размерности
+базовой среды. Для LLM используется текстовая цель; ненужный DistilBERT заменён пустым
+embedding-слотом, сами сценарии и checkers остаются оригинальными. История обновляется после каждого шага и обнуляется при reset.
+Успех читается из transition info: adapter автоматически сбрасывает состояние эпизода.
+
+В output сохраняются cases, config, steps.jsonl с наблюдениями/ответами, episodes.json,
+summary.json: macro/micro SR, SR по задачам, среднее число шагов успешных эпизодов,
+ошибки формата/разрешений. Бюджетные остановки помечаются `truncated`.
+Логи могут быть большими. Скрипт не выполняет full fine-tuning, обучение коммуникации
+или DAgger: эти этапы требуют отдельных экспериментов после SFT-baseline.
+
+## Конвертация новых RL Parquet
+
+```bash
+./scripts/run.sh convert --parts /path/to/parts --mode individual --output /tmp/new-sft
+./scripts/run.sh split --individual /tmp/new-sft/individual --output /tmp/new-roles
+```
+
+Каталоги результата должны быть новыми. Конвертер проверяет полноту и успех эпизодов,
+сохраняет историю предложенных действий до фильтрации и поддерживает 8746/8749 наблюдений.
+Старый формат 8746 не объявляет REQUEST_SAPLING доступным действием.
+Тексты инструкций восстанавливаются из указанного scenario-файла — проверяйте его версию.
+Не объединяйте raw-сборы с пересекающимися trajectory_id в одной папке.
+
+CPU Docker-путь `data/run_mappo_sft_hf.py`, `Dockerfile.sft` и `compose.sft.yaml` сохранён
+для явной публикации нового dataset в HF. Нужны `HF_TOKEN`, `SFT_OUTPUT_REPO`,
+`SFT_SOURCE_REPO`, `SFT_SOURCE_REVISION`, `SFT_SOURCE_FOLDER`. Пропуск битых Parquet по
+умолчанию отключён; публикация не является частью обучения и автоматически не запускается.
+
+## Проверки
+
+```bash
+python -m unittest discover -s tests -v
+TEACHLLM_INTEGRATION=1 python -m unittest discover -s tests -p test_training_integration.py -v
+```
+
+Интеграционный тест создаёт маленькую случайную Qwen3 локально: обновление LoRA, сохранение,
+resume и загрузка политики проверяются на CPU без скачивания весов. Это проверка
+пайплайна, а не качества 4B-модели. CUDA/QLoRA нужно дополнительно проверить коротким
+запуском на целевом V100/A100/H100 перед длинным обучением.
