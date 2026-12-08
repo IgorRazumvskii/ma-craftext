@@ -208,3 +208,23 @@ TEACHLLM_INTEGRATION=1 python -m unittest discover -s tests -p test_training_int
 resume и загрузка политики проверяются на CPU без скачивания весов. Это проверка
 пайплайна, а не качества 4B-модели. CUDA/QLoRA нужно дополнительно проверить коротким
 запуском на целевом V100/A100/H100 перед длинным обучением.
+
+## Comet ML: метрики обучения
+
+Comet подключается явно: `--report-to comet_ml`. Ключ передаётся только в
+переменной окружения `COMET_API_KEY`; не записывайте его в код и `run_config.json`.
+В образе обучения нужен `comet_ml>=3.44,<4`. Задайте также
+`COMET_PROJECT_NAME=teach-llm` и `COMET_WORKSPACE=igorrazumvskii`. В Docker
+передавайте их через `-e COMET_API_KEY -e COMET_PROJECT_NAME -e COMET_WORKSPACE`.
+
+Trainer отправляет loss, eval_loss, learning rate, gradient norm и другие
+числовые метрики. Для отключения автоматической загрузки кода и checkpoints
+задайте `COMET_LOG_ASSETS=FALSE` и `COMET_AUTO_LOG_CODE=FALSE`. SR среды не
+вычисляется во время SFT и не отправляется автоматически. Для возобновления
+существующего experiment задайте `COMET_EXPERIMENT_KEY` и `COMET_MODE=get_or_create`.
+
+`train_by_record_source` и `validation_by_record_source` в `run_config.json`
+показывают реальные доли метаданных `new_mappo` и `heuristic_v4` выбранных
+примеров. `*_by_source_file` показывает файлы, а `--balance-tasks` не фиксирует
+доли источников. Параметр `--report-to` включён в контракт resume: checkpoint,
+запущенный с `none`, нельзя продолжить с `comet_ml` без изменения контракта.

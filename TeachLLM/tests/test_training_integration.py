@@ -36,6 +36,7 @@ class TrainingIntegration(unittest.TestCase):
             data=tmp/'data'/'builder';data.mkdir(parents=True)
             for i,split in enumerate(('train','validation','test')):
                 rows=[record(tid=i*100+j) for j in range(2)]
+                for j, row in enumerate(rows): row['metadata']['source'] = ('new_mappo', 'heuristic_v4')[j]
                 (data/f'{split}.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
             output=tmp/'run'
             cmd=[sys.executable,str(ROOT/'train/train_sft.py'),'--data',str(data.parent),'--role','BUILDER','--output',str(output),
@@ -46,6 +47,8 @@ class TrainingIntegration(unittest.TestCase):
             checkpoint=output/'checkpoint-1'
             self.assertTrue((checkpoint/'optimizer.pt').exists())
             self.assertTrue((output/'final/adapter_model.safetensors').exists())
+            run_config=json.loads((output/'run_config.json').read_text())
+            self.assertEqual(run_config['selected']['train_by_record_source'], {'new_mappo':1, 'heuristic_v4':1})
             result=subprocess.run(cmd+['--resume',str(checkpoint)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
             self.assertEqual(result.returncode,0,result.stderr+'\n'+result.stdout)
             state=json.loads((output/'trainer_state.json').read_text());self.assertEqual(state['global_step'],2)

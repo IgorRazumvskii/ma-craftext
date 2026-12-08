@@ -40,6 +40,7 @@ def arguments():
     p.add_argument('--precision', choices=['auto', 'fp32', 'fp16', 'bf16'], default='auto')
     p.add_argument('--resume', type=Path, help='Explicit Trainer checkpoint directory (includes optimizer state)')
     p.add_argument('--dry-run', action='store_true', help='Validate splits and every selected tokenized example; do not load model weights')
+    p.add_argument('--report-to', choices=['none', 'comet_ml'], default='none', help='Optional Comet logging; configure credentials via environment')
     return p.parse_args()
 
 
@@ -68,6 +69,13 @@ class AssistantCollator:
 def main():
     args = arguments()
     import os
+    if args.report_to == 'comet_ml' and not args.dry_run:
+        if not os.environ.get('COMET_API_KEY'):
+            raise ValueError('COMET_API_KEY must be set when --report-to comet_ml')
+        try:
+            import comet_ml  # noqa: F401; initialize before importing transformers
+        except ImportError as exc:
+            raise RuntimeError('Install comet_ml to enable Comet reporting') from exc
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         raise ValueError("This entry point trains one role on one GPU; launch roles separately")
     if min(args.max_length, args.batch_size, args.grad_accum, args.rank, args.alpha, args.save_steps) <= 0 or args.lr <= 0 or args.epochs <= 0:
@@ -113,7 +121,8 @@ def main():
     selected = {'train': len(train), 'validation': len(validation), 'max_tokens': max(lengths), 'supervised_tokens': supervised}
     for name, subset in [('train', train), ('validation', validation)]:
         from collections import Counter
-        selected[name+'_by_source'] = dict(Counter(e.source for e in subset))
+        selected[name+'_by_source_file'] = dict(Counter(e.source for e in subset))
+        selected[name+'_by_record_source'] = dict(Counter(read_entry(e)['metadata'].get('source', 'unspecified') for e in subset))
         selected[name+'_by_task'] = dict(Counter(e.task for e in subset))
     config = {k: (str(v) if isinstance(v, Path) else [str(p) for p in v] if k == 'data' else v) for k,v in vars(args).items() if k not in ('resume', 'dry_run')}
     import hashlib
@@ -148,7 +157,8 @@ def main():
         fp16=precision=='fp16', bf16=precision=='bf16', use_cpu=not cuda, gradient_checkpointing=True,
         gradient_checkpointing_kwargs={'use_reentrant': False}, optim='adamw_torch',
         save_strategy='steps', eval_strategy='steps', save_steps=args.save_steps, eval_steps=args.save_steps,
-        save_total_limit=3, logging_steps=10, report_to='none', seed=args.seed, data_seed=args.seed,
+        save_total_limit=3, logging_steps=10, report_to=[] if args.report_to == 'none' else [args.report_to],
+        run_name=f'{args.role.lower()}-{args.output.name}', seed=args.seed, data_seed=args.seed,
         remove_unused_columns=False, label_names=['labels'], dataloader_num_workers=0)
     trainer = Trainer(model=model, args=training, train_dataset=train_ds, eval_dataset=validation_ds,
                       data_collator=AssistantCollator(tokenizer.pad_token_id), processing_class=tokenizer)
