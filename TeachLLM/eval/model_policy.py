@@ -9,7 +9,7 @@ from sft_records import parse_action
 
 
 class ModelPolicy:
-    def __init__(self, adapters, *, device='auto', quantize=False, max_length=2048, max_new_tokens=32):
+    def __init__(self, adapters, *, device='auto', quantize=False, double_quant=False, max_length=2048, max_new_tokens=32):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
         from peft import PeftConfig, PeftModel
@@ -38,11 +38,12 @@ class ModelPolicy:
         cuda = torch.cuda.is_available() and device != 'cpu'
         if device == 'cuda' and not cuda: raise ValueError('CUDA requested but unavailable')
         if quantize and not cuda: raise ValueError('4-bit inference requires CUDA')
+        if double_quant and not quantize: raise ValueError('Double quantization requires 4-bit inference')
         self.device = 'cuda:0' if cuda else 'cpu'
         dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if cuda else torch.float32
         kwargs = {'torch_dtype': dtype, 'attn_implementation': 'sdpa', 'revision': revisions.pop(), 'trust_remote_code': False}
         if quantize:
-            kwargs['quantization_config'] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_compute_dtype=dtype)
+            kwargs['quantization_config'] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=double_quant, bnb_4bit_compute_dtype=dtype)
             kwargs['device_map'] = {'': 0}
         model = AutoModelForCausalLM.from_pretrained(bases.pop(), **kwargs)
         self.model = PeftModel.from_pretrained(model, str(adapters[first]), adapter_name=first)
