@@ -35,6 +35,7 @@ def main():
             def encode(self, instructions): return np.zeros((len(instructions), 1), dtype=np.float32)
         env = MultiAgentInstructionAdapter(CraftaxCoopSymbolicEnvWithMyWrapper(),
             config_name=args.config, encode_model_class=TextOnlyEncoder)
+        env.capture_terminal_state = True
         _, classes = read_layout(MA/'craftax/craftax_together_talens/constants.py')
         agents = list(env.agents)
         if len(agents) != 3: raise ValueError('The SFT contract requires three agents')
@@ -61,6 +62,29 @@ def main():
             return views
         def reply(data):
             protocol.write(json.dumps(data, ensure_ascii=False)+'\n'); protocol.flush()
+        render = None; frames = []
+        def image_for(base_state):
+            nonlocal render
+            from PIL import Image, ImageDraw
+            if render is None:
+                from craftax_together_talens.renderer.renderer_pixels import render_craftax_pixels
+                from craftax_together_talens.constants import TEXTURES, load_player_specific_textures
+                size = 16
+                static = env.env.static_env_params
+                textures = load_player_specific_textures(TEXTURES[size], len(agents))
+                # The original renderer leaves this Python boolean dynamic under jit.
+                # Recompile its undecorated function with the flag static.
+                render_pixels = jax.jit(render_craftax_pixels.__wrapped__, static_argnums=(1, 2, 4))
+                render = lambda st: render_pixels(st, size, static, textures, False)
+            pixels = np.asarray(render(base_state))
+            if len(pixels) != 3: raise ValueError('Expected three rendered player views')
+            panels = [Image.fromarray(np.clip(p, 0, 255).astype(np.uint8)).convert('RGB') for p in pixels]
+            w, h = panels[0].size
+            frame = Image.new('RGB', (w * 3, h + 22), 'black')
+            draw = ImageDraw.Draw(frame)
+            for i, (panel, role) in enumerate(zip(panels, ('MINER', 'BUILDER', 'CRAFTER / WARRIOR'))):
+                draw.text((i*w+4, 4), role, fill='white'); frame.paste(panel, (i*w, 22))
+            return frame
         reply({'ok': True, 'event': 'ready', 'tasks': list(env.task_names), 'instructions': texts, 'instruction_to_task': task_ids})
         for line in sys.stdin:
             try:
@@ -72,7 +96,9 @@ def main():
                     rng, key = jax.random.split(jax.random.PRNGKey(int(request['seed'])))
                     obs, state = env.reset(key, instruction_idx=instruction)
                     history = [[] for _ in agents]; terminal = False
-                    reply({'ok': True, 'views': observe()})
+                    result = {'ok': True, 'views': observe()}
+                    frames = [image_for(state.env_state)] if request.get('render') else []
+                    reply(result)
                 elif command == 'step':
                     if terminal: raise ValueError('Reset before stepping')
                     chosen = request['actions']
@@ -86,7 +112,19 @@ def main():
                     terminal = bool(np.asarray(dones['__all__']))
                     # Adapter auto-resets at terminal: success belongs to info, NOT returned state.
                     success = bool(np.asarray(info['user_info']['Instructions/instruction_done'])[0] > .5)
-                    reply({'ok': True, 'done': terminal, 'success': success, 'views': [] if terminal else observe()})
+                    result = {'ok': True, 'done': terminal, 'success': success, 'views': [] if terminal else observe()}
+                    if request.get('render'):
+                        frames.append(image_for(info['terminal_state'] if terminal else state.env_state))
+                    reply(result)
+                elif command == 'save_gif':
+                    if not frames: raise ValueError('No rendered frames for this episode')
+                    fps = float(request['fps'])
+                    if not 0 < fps <= 50: raise ValueError('GIF fps must be between 0 and 50')
+                    path = Path(request['path'])
+                    if path.exists(): raise ValueError('GIF output already exists')
+                    frames[0].save(path, format='GIF', save_all=True, append_images=frames[1:],
+                                   duration=max(20, round(1000/fps)), loop=0, optimize=False)
+                    reply({'ok': True, 'frames': len(frames)})
                 else: raise ValueError(f'Unknown command {command}')
             except Exception as exc:
                 reply({'ok': False, 'error': f'{type(exc).__name__}: {exc}'})

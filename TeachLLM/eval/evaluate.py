@@ -54,9 +54,11 @@ def main():
     p.add_argument('--max-new-tokens', type=int, default=32)
     p.add_argument('--device', choices=['auto','cpu','cuda'], default='auto')
     p.add_argument('--quantize', action='store_true')
+    p.add_argument('--gif', action='store_true', help='Save one GIF per episode with three agent views')
+    p.add_argument('--gif-fps', type=float, default=3)
     args = p.parse_args()
     cases = json.loads(args.cases.read_text())
-    if not cases or args.max_steps <= 0: raise ValueError('Need cases and a positive step limit')
+    if not cases or args.max_steps <= 0 or not 0 < args.gif_fps <= 50: raise ValueError('Need cases and positive step and frame limits')
     keys = [(c['instruction_idx'], c['seed']) for c in cases]
     if len(set(keys)) != len(keys): raise ValueError('Duplicate evaluation case')
     if args.output.exists(): raise ValueError('Evaluation output must be new')
@@ -74,10 +76,12 @@ def main():
         args.output.mkdir(parents=True)
         (args.output/'config.json').write_text(json.dumps({k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},indent=2))
         (args.output/'cases.json').write_text(json.dumps(cases, indent=2))
+        if args.gif: (args.output/'gifs').mkdir()
         results = []; errors = Counter(); total_actions = 0
         with (args.output/'steps.jsonl').open('x') as log:
             for instruction, seed in keys:
-                views = env.request(cmd='reset', instruction_idx=instruction, seed=seed)['views']
+                initial = env.request(cmd='reset', instruction_idx=instruction, seed=seed, render=args.gif)
+                views = initial['views']
                 success = False; done = False
                 for step in range(args.max_steps):
                     answers = [policy.act(v['role'], v['messages'], v['allowed_actions']) for v in views]
@@ -85,7 +89,7 @@ def main():
                         total_actions += 1
                         if answer['error']: errors[answer['error']] += 1
                     # Every agent acts on the SAME pre-step state, regardless of generation order.
-                    result = env.request(cmd='step', actions=[a['action'] for a in answers])
+                    result = env.request(cmd='step', actions=[a['action'] for a in answers], render=args.gif)
                     log.write(json.dumps({'instruction_idx':instruction,'seed':seed,'step':step,'views':views,'answers':answers,
                                           'success':result['success'],'done':result['done']})+'\n'); log.flush()
                     success = result['success']; done = result['done']
@@ -93,6 +97,13 @@ def main():
                     views = result['views']
                 task = env.ready['tasks'][env.ready['instruction_to_task'][instruction]]
                 record = {'instruction_idx':instruction,'seed':seed,'task':task,'success':success,'steps':step+1,'truncated':not done}
+                if args.gif:
+                    import re
+                    safe_task = re.sub(r'[^A-Za-z0-9_-]+', '_', task)
+                    name = f'{len(results):03d}_{safe_task}_i{instruction}_s{seed}.gif'
+                    gif_path = (args.output/'gifs'/name).resolve()
+                    gif_result = env.request(cmd='save_gif', path=str(gif_path), fps=args.gif_fps)
+                    record['gif'] = 'gifs/'+name; record['gif_frames'] = gif_result['frames']
                 results.append(record); print(json.dumps(record), flush=True)
                 (args.output/'episodes.json').write_text(json.dumps(results,indent=2))
         by_task = defaultdict(list)

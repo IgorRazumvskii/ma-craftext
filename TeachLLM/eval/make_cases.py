@@ -12,7 +12,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--env-python', default=sys.executable)
     p.add_argument('--config', default='easy_train')
-    p.add_argument('--tasks', nargs='+', required=True)
+    tasks = p.add_mutually_exclusive_group(required=True)
+    tasks.add_argument('--tasks', nargs='+')
+    tasks.add_argument('--all-tasks', action='store_true', help='All tasks in the configured environment catalogue')
     p.add_argument('--episodes-per-task', type=int, default=10)
     p.add_argument('--seed-start', type=int, required=True, help='Reserve disjoint development/test seed ranges yourself')
     p.add_argument('--output', type=Path, required=True)
@@ -22,11 +24,13 @@ def main():
     env = Environment(args.env_python, args.config)
     try:
         cases = []; rng = random.Random(args.seed_start)
-        if len(set(args.tasks)) != len(args.tasks): raise ValueError('Duplicate task')
-        for task in args.tasks:
+        requested = env.ready['tasks'] if args.all_tasks else args.tasks
+        if len(set(requested)) != len(requested): raise ValueError('Duplicate task')
+        for task in requested:
             if task not in env.ready['tasks']: raise ValueError(f'Unknown task {task}')
             index = env.ready['tasks'].index(task)
             instructions = [i for i,t in enumerate(env.ready['instruction_to_task']) if t == index]
+            if not instructions: raise ValueError(f'Task {task} has no instructions in selected config')
             for _ in range(args.episodes_per_task):
                 instruction = rng.choice(instructions)
                 cases.append({'instruction_idx':instruction,'seed':args.seed_start+len(cases), 'task':task,
