@@ -2,11 +2,25 @@
 """Evaluate three role adapters in the real instruction environment; fixed cases, no API."""
 import argparse
 from collections import Counter, defaultdict
+import copy
 import json
 from pathlib import Path
 import subprocess
 import sys
 from model_policy import ModelPolicy
+
+
+def model_views_for(views, clear_roles):
+    """Change only the policy input; the environment still tracks true history."""
+    if not clear_roles: return views
+    result = copy.deepcopy(views)
+    for view in result:
+        if view['role'] in clear_roles:
+            messages = view['messages']
+            state = json.loads(messages[1]['content'])
+            state['selected_action_history'] = []
+            messages[1]['content'] = json.dumps(state, ensure_ascii=False, separators=(',', ':'))
+    return result
 
 
 class Environment:
@@ -56,6 +70,8 @@ def main():
     p.add_argument('--quantize', action='store_true')
     p.add_argument('--gif', action='store_true', help='Save one GIF per episode with three agent views')
     p.add_argument('--gif-fps', type=float, default=3)
+    p.add_argument('--clear-history-for', choices=['MINER','BUILDER','CRAFTER'], action='append', default=[],
+                   help='Ablation: hide selected_action_history from specified roles, keeping all other inputs unchanged')
     args = p.parse_args()
     cases = json.loads(args.cases.read_text())
     if not cases or args.max_steps <= 0 or not 0 < args.gif_fps <= 50: raise ValueError('Need cases and positive step and frame limits')
@@ -84,14 +100,17 @@ def main():
                 views = initial['views']
                 success = False; done = False
                 for step in range(args.max_steps):
-                    answers = [policy.act(v['role'], v['messages'], v['allowed_actions']) for v in views]
+                    model_views = model_views_for(views, set(args.clear_history_for))
+                    answers = [policy.act(v['role'], v['messages'], v['allowed_actions']) for v in model_views]
                     for answer in answers:
                         total_actions += 1
                         if answer['error']: errors[answer['error']] += 1
                     # Every agent acts on the SAME pre-step state, regardless of generation order.
                     result = env.request(cmd='step', actions=[a['action'] for a in answers], render=args.gif)
-                    log.write(json.dumps({'instruction_idx':instruction,'seed':seed,'step':step,'views':views,'answers':answers,
-                                          'success':result['success'],'done':result['done']})+'\n'); log.flush()
+                    row = {'instruction_idx':instruction,'seed':seed,'step':step,'views':views,'answers':answers,
+                           'success':result['success'],'done':result['done']}
+                    if args.clear_history_for: row['model_views'] = model_views
+                    log.write(json.dumps(row)+'\n'); log.flush()
                     success = result['success']; done = result['done']
                     if done: break
                     views = result['views']
