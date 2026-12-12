@@ -34,6 +34,8 @@ def arguments():
     p.add_argument('--rank', type=int, default=16)
     p.add_argument('--alpha', type=int, default=32)
     p.add_argument('--dropout', type=float, default=.05)
+    p.add_argument('--history-dropout', type=float, default=0.0,
+                   help='Deterministically hide history for this fraction of train examples (0 preserves baseline)')
     p.add_argument('--save-steps', type=int, default=250)
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
@@ -45,11 +47,34 @@ def arguments():
 
 
 class RecordsDataset:
-    def __init__(self, entries, tokenizer, max_length):
+    def __init__(self, entries, tokenizer, max_length, history_dropout=0.0, seed=42):
         self.entries, self.tokenizer, self.max_length = entries, tokenizer, max_length
+        self.history_dropout, self.seed = history_dropout, seed
     def __len__(self): return len(self.entries)
     def __getitem__(self, index):
-        return encode_record(self.tokenizer, read_entry(self.entries[index]), self.max_length)
+        encoded, _ = self.encode_with_info(index)
+        return encoded
+
+    def encode_with_info(self, index):
+        entry = self.entries[index]
+        row = read_entry(entry)
+        cleared = clear_selected_history(row, entry.source, self.seed, self.history_dropout)
+        return encode_record(self.tokenizer, row, self.max_length), cleared
+
+
+def clear_selected_history(row, source, seed, probability):
+    """Apply a stable per-record mask; preserve target, observations and on-disk input."""
+    if probability <= 0: return False
+    import hashlib
+    meta = row['metadata']
+    key = json.dumps([seed, source, meta['trajectory_id'], meta['step_id'], meta['agent_id']], separators=(',', ':'))
+    draw = int.from_bytes(hashlib.sha256(key.encode('utf-8')).digest()[:8], 'big') / 2**64
+    if draw >= probability: return False
+    view = json.loads(row['messages'][1]['content'])
+    if not view['selected_action_history']: return False
+    view['selected_action_history'] = []
+    row['messages'][1]['content'] = json.dumps(view, ensure_ascii=False, separators=(',', ':'))
+    return True
 
 
 class AssistantCollator:
@@ -80,8 +105,8 @@ def main():
         raise ValueError("This entry point trains one role on one GPU; launch roles separately")
     if min(args.max_length, args.batch_size, args.grad_accum, args.rank, args.alpha, args.save_steps) <= 0 or args.lr <= 0 or args.epochs <= 0:
         raise ValueError('Lengths, batch sizes, LoRA sizes, LR and epochs must be positive')
-    if not 0 <= args.dropout < 1 or args.max_steps == 0 or args.max_steps < -1:
-        raise ValueError('Invalid dropout or max_steps')
+    if not 0 <= args.dropout < 1 or not 0 <= args.history_dropout <= 1 or args.max_steps == 0 or args.max_steps < -1:
+        raise ValueError('Invalid dropout, history_dropout or max_steps')
     args.output = args.output.resolve()
     if args.resume:
         args.resume = args.resume.resolve()
@@ -110,15 +135,17 @@ def main():
     if tokenizer.pad_token_id is None: tokenizer.pad_token = tokenizer.eos_token
     if tokenizer.pad_token_id is None: raise ValueError('Tokenizer requires pad or eos token')
     tokenizer.padding_side = 'right'
-    train_ds = RecordsDataset(train, tokenizer, args.max_length)
+    train_ds = RecordsDataset(train, tokenizer, args.max_length, history_dropout=args.history_dropout, seed=args.seed)
     validation_ds = RecordsDataset(validation, tokenizer, args.max_length)
     # Full selected-subset preflight prevents a late silent truncation/failure during training.
-    lengths = []; supervised = 0
+    lengths = []; supervised = 0; history_cleared = 0
     for ds in (train_ds, validation_ds):
         for i in range(len(ds)):
-            encoded = ds[i]; lengths.append(len(encoded['input_ids']))
+            encoded, cleared = ds.encode_with_info(i); lengths.append(len(encoded['input_ids']))
+            if ds is train_ds: history_cleared += int(cleared)
             supervised += sum(t != -100 for t in encoded['labels'])
-    selected = {'train': len(train), 'validation': len(validation), 'max_tokens': max(lengths), 'supervised_tokens': supervised}
+    selected = {'train': len(train), 'validation': len(validation), 'max_tokens': max(lengths), 'supervised_tokens': supervised,
+                'train_history_cleared': history_cleared}
     for name, subset in [('train', train), ('validation', validation)]:
         from collections import Counter
         selected[name+'_by_source_file'] = dict(Counter(e.source for e in subset))

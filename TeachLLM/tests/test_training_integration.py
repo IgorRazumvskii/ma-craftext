@@ -37,10 +37,13 @@ class TrainingIntegration(unittest.TestCase):
             for i,split in enumerate(('train','validation','test')):
                 rows=[record(tid=i*100+j) for j in range(2)]
                 for j, row in enumerate(rows): row['metadata']['source'] = ('new_mappo', 'heuristic_v4')[j]
+                for row in rows:
+                    view=json.loads(row['messages'][1]['content']); view['selected_action_history']=['LEFT']
+                    row['messages'][1]['content']=json.dumps(view,separators=(',',':'))
                 (data/f'{split}.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in rows))
             output=tmp/'run'
             cmd=[sys.executable,str(ROOT/'train/train_sft.py'),'--data',str(data.parent),'--role','BUILDER','--output',str(output),
-                 '--model',str(model_dir),'--method','lora','--device','cpu','--max-length','4096','--max-steps','2','--save-steps','1','--grad-accum','1']
+                 '--model',str(model_dir),'--method','lora','--device','cpu','--max-length','4096','--max-steps','2','--save-steps','1','--grad-accum','1','--history-dropout','1']
             env=dict(os.environ,OMP_NUM_THREADS='1',TOKENIZERS_PARALLELISM='false',PYTHONDONTWRITEBYTECODE='1')
             result=subprocess.run(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
             self.assertEqual(result.returncode,0,result.stderr+'\n'+result.stdout)
@@ -49,6 +52,7 @@ class TrainingIntegration(unittest.TestCase):
             self.assertTrue((output/'final/adapter_model.safetensors').exists())
             run_config=json.loads((output/'run_config.json').read_text())
             self.assertEqual(run_config['selected']['train_by_record_source'], {'new_mappo':1, 'heuristic_v4':1})
+            self.assertEqual(run_config['selected']['train_history_cleared'], 2)
             result=subprocess.run(cmd+['--resume',str(checkpoint)],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
             self.assertEqual(result.returncode,0,result.stderr+'\n'+result.stdout)
             state=json.loads((output/'trainer_state.json').read_text());self.assertEqual(state['global_step'],2)
