@@ -24,7 +24,7 @@ class FakeEnv:
     def close(self): pass
 
 class FakePolicy:
-    def __init__(self,*args,**kwargs): pass
+    def __init__(self,*args,**kwargs): self.contracts={r:{'config':{}} for r in ('MINER','BUILDER','CRAFTER')}
     def act(self,*args): return {'raw':'<action>NOOP</action>','action':'NOOP','error':None}
 
 class EvalTest(unittest.TestCase):

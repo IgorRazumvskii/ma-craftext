@@ -92,7 +92,10 @@ def main():
     for double in (False,True):
         print(f'Loading model: double_quant={double}',flush=True)
         policy=ModelPolicy({args.role:args.adapter},double_quant=double,**kwargs)
-        try:all_results.append(inference(policy,args.role,rows))
+        try:
+            if policy.contracts[args.role]['config'].get('sequence_context_turns',0):
+                raise ValueError('This ablation requires a single-state adapter; sequence inputs need their own context')
+            all_results.append(inference(policy,args.role,rows))
         finally:
             del policy
             gc.collect()

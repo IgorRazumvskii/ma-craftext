@@ -23,6 +23,19 @@ def model_views_for(views, clear_roles):
     return result
 
 
+def add_sequence_context(views, previous, roles, turns):
+    """Use only previously presented local observations and executed actions."""
+    if not roles: return views
+    result = copy.deepcopy(views)
+    for view in result:
+        role = view['role']
+        if role in roles:
+            messages = view['messages']
+            previous_turns = previous[role][-turns:]
+            view['messages'] = [messages[0]] + [m for pair in previous_turns for m in pair] + messages[1:]
+    return result
+
+
 class Environment:
     def __init__(self, python, config):
         self.proc = subprocess.Popen([python, '-u', str(Path(__file__).with_name('env_service.py')), '--config', config],
@@ -70,6 +83,9 @@ def main():
     p.add_argument('--quantize', action='store_true')
     p.add_argument('--gif', action='store_true', help='Save one GIF per episode with three agent views')
     p.add_argument('--gif-fps', type=float, default=3)
+    p.add_argument('--sequence-role', choices=['MINER','BUILDER','CRAFTER'], action='append', default=[], help='Role using a sequence-trained adapter')
+    p.add_argument('--sequence-turns', type=int, default=2, choices=[1, 2])
+    p.add_argument('--sequence-max-length', type=int, default=4096)
     p.add_argument('--clear-history-for', choices=['MINER','BUILDER','CRAFTER'], action='append', default=[],
                    help='Ablation: hide selected_action_history from specified roles, keeping all other inputs unchanged')
     args = p.parse_args()
@@ -78,6 +94,7 @@ def main():
     keys = [(c['instruction_idx'], c['seed']) for c in cases]
     if len(set(keys)) != len(keys): raise ValueError('Duplicate evaluation case')
     if args.output.exists(): raise ValueError('Evaluation output must be new')
+    if set(args.sequence_role) & set(args.clear_history_for): raise ValueError('Sequence and history ablation cannot target the same role')
     env = Environment(args.env_python, args.config)
     try:
         if any(type(i) is not int or type(s) is not int or not 0 <= i < len(env.ready['instructions']) or not 0 <= s < 2**32 for i,s in keys):
@@ -88,7 +105,12 @@ def main():
             if case.get('task', actual_task) != actual_task or case.get('instruction_text', env.ready['instructions'][ii]) != env.ready['instructions'][ii]:
                 raise ValueError('Cases do not match the selected environment catalogue')
         policy = ModelPolicy({r.upper():getattr(args,r) for r in ('miner','builder','crafter')}, device=args.device,
-                             quantize=args.quantize, max_length=args.max_length, max_new_tokens=args.max_new_tokens)
+                             quantize=args.quantize, max_length=args.max_length, max_new_tokens=args.max_new_tokens,
+                             role_max_lengths={r:args.sequence_max_length for r in args.sequence_role})
+        for role,contract in policy.contracts.items():
+            expected=contract['config'].get('sequence_context_turns',0)
+            actual=args.sequence_turns if role in args.sequence_role else 0
+            if expected != actual: raise ValueError(f'{role}: adapter requires {expected} sequence turns, evaluation requested {actual}')
         args.output.mkdir(parents=True)
         (args.output/'config.json').write_text(json.dumps({k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()},indent=2))
         (args.output/'cases.json').write_text(json.dumps(cases, indent=2))
@@ -97,10 +119,11 @@ def main():
         with (args.output/'steps.jsonl').open('x') as log:
             for instruction, seed in keys:
                 initial = env.request(cmd='reset', instruction_idx=instruction, seed=seed, render=args.gif)
-                views = initial['views']
+                views = initial['views']; previous = {r:[] for r in ('MINER','BUILDER','CRAFTER')}
                 success = False; done = False
                 for step in range(args.max_steps):
                     model_views = model_views_for(views, set(args.clear_history_for))
+                    model_views = add_sequence_context(model_views, previous, set(args.sequence_role), args.sequence_turns)
                     answers = [policy.act(v['role'], v['messages'], v['allowed_actions']) for v in model_views]
                     for answer in answers:
                         total_actions += 1
@@ -109,8 +132,13 @@ def main():
                     result = env.request(cmd='step', actions=[a['action'] for a in answers], render=args.gif)
                     row = {'instruction_idx':instruction,'seed':seed,'step':step,'views':views,'answers':answers,
                            'success':result['success'],'done':result['done']}
-                    if args.clear_history_for: row['model_views'] = model_views
+                    if args.clear_history_for or args.sequence_role: row['model_views'] = model_views
                     log.write(json.dumps(row)+'\n'); log.flush()
+                    for view,answer in zip(views,answers):
+                        role=view['role']
+                        if role in args.sequence_role:
+                            previous[role].append((view['messages'][1], {'role':'assistant','content':f"<action>{answer['action']}</action>"}))
+                            previous[role]=previous[role][-args.sequence_turns:]
                     success = result['success']; done = result['done']
                     if done: break
                     views = result['views']

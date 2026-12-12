@@ -26,6 +26,7 @@ def arguments():
     p.add_argument('--max-validation', type=int, default=2000, help='0 uses all validation records')
     p.add_argument('--balance-tasks', action='store_true', help='Stratify the capped train subset by task, without duplicating examples')
     p.add_argument('--keep-ineffective', action='store_true')
+    p.add_argument('--sequence-context-turns', type=int, default=0, choices=[0, 1, 2], help='Use a prepared mappo_sequence_v1 dataset with this many past turns')
     p.add_argument('--epochs', type=float, default=1)
     p.add_argument('--max-steps', type=int, default=-1)
     p.add_argument('--batch-size', type=int, default=1)
@@ -105,6 +106,8 @@ def main():
         raise ValueError("This entry point trains one role on one GPU; launch roles separately")
     if min(args.max_length, args.batch_size, args.grad_accum, args.rank, args.alpha, args.save_steps) <= 0 or args.lr <= 0 or args.epochs <= 0:
         raise ValueError('Lengths, batch sizes, LoRA sizes, LR and epochs must be positive')
+    if args.sequence_context_turns and (args.history_dropout or args.keep_ineffective):
+        raise ValueError('Sequence experiment cannot combine history dropout or change source filtering')
     if not 0 <= args.dropout < 1 or not 0 <= args.history_dropout <= 1 or args.max_steps == 0 or args.max_steps < -1:
         raise ValueError('Invalid dropout, history_dropout or max_steps')
     args.output = args.output.resolve()
@@ -126,7 +129,12 @@ def main():
     if precision == 'bf16' and cuda and not torch.cuda.is_bf16_supported(): raise ValueError('GPU lacks native BF16; use fp16 (V100)')
     if precision == 'fp16' and not cuda: raise ValueError('CPU smoke tests require fp32')
     dtype = {'fp32': torch.float32, 'fp16': torch.float16, 'bf16': torch.bfloat16}[precision]
-    entries, audit = scan_role(args.data, args.role, drop_ineffective=not args.keep_ineffective)
+    if args.sequence_context_turns:
+        if len(args.data)!=1: raise ValueError('Sequence training requires one prepared dataset root')
+        from sequence_records import scan_sequences
+        entries, audit = scan_sequences(args.data[0], args.role, args.sequence_context_turns)
+    else:
+        entries, audit = scan_role(args.data, args.role, drop_ineffective=not args.keep_ineffective)
     train = select_entries(entries['train'], args.max_train, args.seed, args.balance_tasks)
     validation = select_entries(entries['validation'], args.max_validation, args.seed+1)
     if not train or not validation: raise ValueError('Need nonempty train and validation for this role after filtering')
@@ -153,7 +161,7 @@ def main():
         selected[name+'_by_task'] = dict(Counter(e.task for e in subset))
     config = {k: (str(v) if isinstance(v, Path) else [str(p) for p in v] if k == 'data' else v) for k,v in vars(args).items() if k not in ('resume', 'dry_run')}
     import hashlib
-    code_hashes = {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in ('data/sft_records.py','train/train_sft.py')}
+    code_hashes = {name: hashlib.sha256((ROOT/name).read_bytes()).hexdigest() for name in (('data/sft_records.py','train/train_sft.py','data/sequence_records.py') if args.sequence_context_turns else ('data/sft_records.py','train/train_sft.py'))}
     contract = {'code_sha256': code_hashes, 'config': config, 'files': audit['files'], 'system_prompt': audit['system_prompt'],
                 'chat_template': tokenizer.chat_template, 'selected': selected}
     if args.resume:

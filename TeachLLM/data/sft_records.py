@@ -223,7 +223,7 @@ def select_entries(entries, limit, seed, balance_tasks=False):
 def encode_record(tokenizer, row, max_length):
     """Mask the exact inference prefix. Never truncate either the state or the answer."""
     messages = row['messages']
-    prefix = tokenizer.apply_chat_template(messages[:2], tokenize=True, add_generation_prompt=True)
+    prefix = tokenizer.apply_chat_template(messages[:-1], tokenize=True, add_generation_prompt=True)
     full = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=False)
     if full[:len(prefix)] != prefix or len(full) <= len(prefix):
         raise ValueError('Chat template is not prefix-compatible; cannot safely mask assistant loss')

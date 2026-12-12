@@ -28,6 +28,8 @@ def main():
     selected = select_entries(entries[args.split], args.limit, args.seed)
     if not selected: raise ValueError('Empty evaluation split')
     policy = ModelPolicy({args.role:args.adapter}, device=args.device, quantize=args.quantize, max_length=args.max_length)
+    if policy.contracts[args.role]['config'].get('sequence_context_turns', 0):
+        raise ValueError('This action evaluator supports single-state adapters only; sequence evaluation needs matching past turns')
     actions, correct, errors = Counter(), Counter(), Counter(); predictions = []
     for entry in selected:
         row = read_entry(entry); view, expected = validate_record(row, args.role)

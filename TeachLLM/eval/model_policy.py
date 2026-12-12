@@ -9,7 +9,7 @@ from sft_records import parse_action
 
 
 class ModelPolicy:
-    def __init__(self, adapters, *, device='auto', quantize=False, double_quant=False, max_length=2048, max_new_tokens=32):
+    def __init__(self, adapters, *, device='auto', quantize=False, double_quant=False, max_length=2048, max_new_tokens=32, role_max_lengths=None):
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
         from peft import PeftConfig, PeftModel
@@ -21,7 +21,8 @@ class ModelPolicy:
         if len(bases) != 1: raise ValueError('Role adapters must use the same base model')
         first = next(iter(adapters))
         self.tokenizer = AutoTokenizer.from_pretrained(str(adapters[first]), trust_remote_code=False)
-        self.contracts = {}
+        self.contracts = {}; self.role_max_lengths = {}
+        role_max_lengths = role_max_lengths or {}
         for role, path in adapters.items():
             path = Path(path)
             run_path = path.parent/'run_config.json'
@@ -29,8 +30,10 @@ class ModelPolicy:
             contract = json.loads(run_path.read_text())
             if contract['config']['role'] != role: raise ValueError(f'Adapter {path} was not trained for {role}')
             if contract['chat_template'] != self.tokenizer.chat_template: raise ValueError('Role chat templates differ')
-            if contract['config']['max_length'] < max_length:
+            role_limit = role_max_lengths.get(role, max_length)
+            if role_limit < 1 or contract['config']['max_length'] < role_limit:
                 raise ValueError('Inference max_length exceeds training contract')
+            self.role_max_lengths[role] = role_limit
             self.contracts[role] = contract
         systems = {c['system_prompt'] for c in self.contracts.values()}
         revisions = {c['config']['revision'] for c in self.contracts.values()}
@@ -60,7 +63,7 @@ class ModelPolicy:
         if messages[0]['content'] != self.contracts[role]['system_prompt']:
             raise ValueError('Inference system prompt differs from training')
         ids = self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
-        if len(ids)+self.max_new_tokens > self.max_length:
+        if len(ids)+self.max_new_tokens > self.role_max_lengths[role]:
             raise ValueError('Inference context budget exceeded; do not silently truncate observation')
         inputs = torch.tensor([ids], device=self.device)
         stop_ids = self.tokenizer.encode('</action>', add_special_tokens=False)
