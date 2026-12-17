@@ -25,6 +25,7 @@ def arguments():
     p.add_argument('--max-train', type=int, default=30000, help='0 uses all retained train records')
     p.add_argument('--max-validation', type=int, default=2000, help='0 uses all validation records')
     p.add_argument('--balance-tasks', action='store_true', help='Stratify the capped train subset by task, without duplicating examples')
+    p.add_argument('--preserve-selected-order', action='store_true', help='Use every preselected train and validation record in file order; require explicit matching limits')
     p.add_argument('--keep-ineffective', action='store_true')
     p.add_argument('--sequence-context-turns', type=int, default=0, choices=[0, 1, 2], help='Use a prepared mappo_sequence_v1 dataset with this many past turns')
     p.add_argument('--epochs', type=float, default=1)
@@ -135,8 +136,13 @@ def main():
         entries, audit = scan_sequences(args.data[0], args.role, args.sequence_context_turns)
     else:
         entries, audit = scan_role(args.data, args.role, drop_ineffective=not args.keep_ineffective)
-    train = select_entries(entries['train'], args.max_train, args.seed, args.balance_tasks)
-    validation = select_entries(entries['validation'], args.max_validation, args.seed+1)
+    if args.preserve_selected_order:
+        if args.sequence_context_turns or args.max_train != len(entries['train']) or args.max_validation != len(entries['validation']):
+            raise ValueError('Preserving order requires a non-sequence dataset and explicit train/validation limits equal to retained rows')
+        train, validation = list(entries['train']), list(entries['validation'])
+    else:
+        train = select_entries(entries['train'], args.max_train, args.seed, args.balance_tasks)
+        validation = select_entries(entries['validation'], args.max_validation, args.seed+1)
     if not train or not validation: raise ValueError('Need nonempty train and validation for this role after filtering')
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision, trust_remote_code=False)
     args.revision = tokenizer.init_kwargs.get('_commit_hash') or args.revision
